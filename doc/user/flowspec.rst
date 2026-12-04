@@ -569,3 +569,47 @@ inside FRRouting.
 .. [Draft-IETF-IDR-Flowspec-Interface-Set] <https://tools.ietf.org/id/draft-ietf-idr-flowspec-interfaceset-03.txt>
 .. [Draft-IETF-IDR-Flow-Spec-V6] <https://tools.ietf.org/id/draft-ietf-idr-flow-spec-v6-10.txt>
 .. [Presentation] <https://docs.google.com/presentation/d/1ekQygUAG5yvQ3wWUyrw4Wcag0LgmbW1kV02IWcU4iUg/edit#slide=id.g378f0e1b5e_1_44>
+
+Experimental Packet Content matching
+------------------------------------
+
+Experimental Packet Content filtering is enabled by default on Linux. Set
+``FRR_FLOWSPEC_PACKET_CONTENT=0`` in the bgpd process environment before starting
+FRR to disable it. Setting the variable to ``1`` explicitly enables it on Linux.
+The backend handles IPv4 FlowSpec in the default VRF. Ordinary FlowSpec routes
+continue to use the existing PBR path. This implementation uses experimental
+wire component number 14. Configure a matching sender for interoperability
+tests.
+
+For Packet Content routes, bgpd sends the complete match and its action to
+Zebra over ZAPI. A Zebra worker installs and removes the corresponding Linux
+iptables rules and retries transient failures. Install and withdraw results are
+returned to bgpd. Use bgpd and Zebra from the same build for this extension.
+
+The IPv4 FlowSpec ``local-install`` configuration selects ingress interfaces
+for Packet Content. The default and ``local-install any`` allow every ingress
+interface. Removing the last configured interface withdraws the locally
+installed Packet Content rules. Changes are applied asynchronously to already
+selected rules. A scope can name up to 256 interfaces. The iptables interface
+wildcard suffix ``+`` is rejected for Packet Content.
+
+The backend owns the ``FRR-FSCONTENT`` chains in the network namespace.
+After an unclean Zebra shutdown, rules can persist until the backend first
+installs a supported rule and rebuilds the chains. A reconnect with an empty
+Packet Content RIB does not by itself clear those chains.
+
+Monitoring Packet Content rules
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+After Zebra confirms installation, ``show bgp ipv4 flowspec detail`` reports
+``installed in PBR (match0x<id>)``. Pass that identifier to
+``show pbr iptable match0x<id>`` to find its Netfilter table and chain.
+
+The named PBR query requests a counter sample asynchronously. Repeat the
+query to display the last available packet and byte counts. Each sample sums
+the Netfilter entries with the same rule comment. For direct inspection of a
+rule in the filter table, match that same comment in the chain:
+
+.. code-block:: shell
+
+   iptables -t filter -nvxL FRR-FSCONTENT

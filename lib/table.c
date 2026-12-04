@@ -280,6 +280,8 @@ struct route_node *route_node_lookup(struct route_table *table,
 		node = rn_tree_find(&table->tree, &rn);
 	else
 		node = rn_hash_node_find(&table->hash, &rn);
+	if (rn.p.family == AF_FLOWSPEC)
+		prefix_flowspec_ptr_free(&rn.p);
 	return (node && node->info) ? route_lock_node(node) : NULL;
 }
 

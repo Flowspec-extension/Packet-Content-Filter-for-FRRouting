@@ -17,6 +17,9 @@
 extern int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
 				   struct bgp_nlri *packet, bool withdraw);
 
+bool bgp_flowspec_content_enabled(void);
+bool bgp_flowspec_has_content(uint8_t *nlri, uint32_t len, afi_t afi);
+
 extern void bgp_flowspec_vty_init(void);
 
 extern int bgp_show_table_flowspec(struct vty *vty, struct bgp *bgp, afi_t afi,

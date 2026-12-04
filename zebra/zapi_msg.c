@@ -44,6 +44,7 @@
 #include "zebra/rt.h"
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_pbr.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_tc.h"
 #include "zebra/table_manager.h"
 #include "zebra/zapi_msg.h"
@@ -4000,6 +4001,13 @@ static inline void zebra_neigh_ip_del(ZAPI_HANDLER_ARGS)
 }
 
 
+static void zread_pbr_flowspec(ZAPI_HANDLER_ARGS)
+{
+	if (client->proto != ZEBRA_ROUTE_BGP || zvrf->vrf->vrf_id != VRF_DEFAULT)
+		return;
+	zebra_flowspec_read(client, msg, hdr->command == ZEBRA_PBR_FLOWSPEC_DELETE);
+}
+
 static inline void zread_iptable(ZAPI_HANDLER_ARGS)
 {
 	struct zebra_pbr_iptable *zpi =
@@ -4221,6 +4229,8 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_IPSET_DESTROY] = zread_ipset,
 	[ZEBRA_IPSET_ENTRY_ADD] = zread_ipset_entry,
 	[ZEBRA_IPSET_ENTRY_DELETE] = zread_ipset_entry,
+	[ZEBRA_PBR_FLOWSPEC_ADD] = zread_pbr_flowspec,
+	[ZEBRA_PBR_FLOWSPEC_DELETE] = zread_pbr_flowspec,
 	[ZEBRA_IPTABLE_ADD] = zread_iptable,
 	[ZEBRA_IPTABLE_DELETE] = zread_iptable,
 	[ZEBRA_VXLAN_FLOOD_CONTROL] = zebra_vxlan_flood_control,

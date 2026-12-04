@@ -238,6 +238,9 @@ typedef enum {
 	ZEBRA_TC_FILTER_DELETE,
 	ZEBRA_OPAQUE_NOTIFY,
 	ZEBRA_SRV6_SID_NOTIFY,
+	ZEBRA_PBR_FLOWSPEC_ADD,
+	ZEBRA_PBR_FLOWSPEC_DELETE,
+	ZEBRA_PBR_FLOWSPEC_NOTIFY,
 } zebra_message_types_t;
 /* Zebra message types. Please update the corresponding
  * command_types array with any changes!
