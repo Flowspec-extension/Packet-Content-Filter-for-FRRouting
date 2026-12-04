@@ -15,6 +15,7 @@
 
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_pbr.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/rt.h"
 #include "zebra/zapi_msg.h"
 #include "zebra/zserv.h"
@@ -397,6 +398,7 @@ static void _zebra_pbr_iptable_free_all(void *arg, bool all)
 	if (iptable->interface_name_list)
 		list_delete(&iptable->interface_name_list);
 
+	XFREE(MTYPE_PBR_IPTABLE, iptable->content);
 	XFREE(MTYPE_PBR_IPTABLE, iptable);
 }
 
@@ -436,6 +438,8 @@ bool zebra_pbr_iptable_hash_equal(const void *arg1, const void *arg2)
 	r1 = (const struct zebra_pbr_iptable *)arg1;
 	r2 = (const struct zebra_pbr_iptable *)arg2;
 
+	if (!!r1->content != !!r2->content)
+		return false;
 	if (r1->vrf_id != r2->vrf_id)
 		return false;
 	if (r1->type != r2->type)
@@ -871,6 +875,12 @@ static void zebra_pbr_cleanup_iptable(struct hash_bucket *b, void *data)
 	struct zebra_pbr_iptable *iptable = b->data;
 	int *sock = data;
 
+	/* Packet Content removal is asynchronous and keeps the PBR object
+	 * registered until the backend confirms withdrawal.
+	 */
+	if (iptable->content)
+		return;
+
 	if (iptable->sock == *sock) {
 		if (hash_release(zrouter.iptable_hash, iptable))
 			_zebra_pbr_iptable_free_all(iptable, true);
@@ -883,6 +893,7 @@ static int zebra_pbr_client_close_cleanup(struct zserv *client)
 {
 	int sock = client->sock;
 
+	zebra_flowspec_client_close(client);
 	if (!sock)
 		return 0;
 	hash_iterate(zrouter.rules_hash, zebra_pbr_cleanup_rules, &sock);
@@ -896,6 +907,45 @@ static int zebra_pbr_client_close_cleanup(struct zserv *client)
 void zebra_pbr_init(void)
 {
 	hook_register(zserv_client_close, zebra_pbr_client_close_cleanup);
+}
+
+void zebra_pbr_finish(void)
+{
+	zebra_flowspec_finish();
+}
+
+static void *pbr_iptable_alloc_intern(void *arg);
+
+struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name,
+						     uint64_t generation)
+{
+	struct zebra_pbr_packet_content content = {};
+	struct zebra_pbr_iptable key = {
+		.sock = client->sock,
+		.vrf_id = VRF_DEFAULT,
+		.family = AF_INET,
+		.content = &content,
+	};
+	struct zebra_pbr_iptable *entry;
+
+	strlcpy(key.ipset_name, name, sizeof(key.ipset_name));
+	entry = hash_get(zrouter.iptable_hash, &key, pbr_iptable_alloc_intern);
+	if (entry->content == &content)
+		entry->content = XCALLOC(MTYPE_PBR_IPTABLE, sizeof(*entry->content));
+	entry->sock = client->sock;
+	entry->content->generation = generation;
+	entry->content->installed = false;
+	entry->content->counters_valid = false;
+	return entry;
+}
+
+void zebra_pbr_content_unregister(struct zebra_pbr_iptable **iptable)
+{
+	if (*iptable) {
+		hash_release(zrouter.iptable_hash, *iptable);
+		zebra_pbr_iptable_free(*iptable);
+		*iptable = NULL;
+	}
 }
 
 static void *pbr_ipset_alloc_intern(void *arg)
@@ -1533,6 +1583,30 @@ static int zebra_pbr_show_iptable_walkcb(struct hash_bucket *bucket, void *arg)
 	struct vty *vty = env->vty;
 	struct zebra_ns *zns = env->zns;
 	char *iptable_name = env->name;
+
+	if (iptable->content) {
+		const struct zebra_pbr_packet_content *content = iptable->content;
+
+		if (iptable_name && !strmatch(iptable_name, iptable->ipset_name) &&
+		    !strmatch(iptable_name, FSC_CHAIN))
+			return HASHWALK_CONTINUE;
+
+		vty_out(vty, "IPtable %s action packet-content\n", iptable->ipset_name);
+		if (!content->installed) {
+			vty_out(vty, "\t installation not confirmed\n");
+			return HASHWALK_CONTINUE;
+		}
+		vty_out(vty, "\t Netfilter table %s, chain %s\n",
+			content->redirect ? "mangle" : "filter", FSC_CHAIN);
+		if (content->counters_valid)
+			vty_out(vty, "\t pkts %" PRIu64 ", bytes %" PRIu64 "\n",
+				content->packets, content->bytes);
+		else
+			vty_out(vty, "\t counters not sampled\n");
+		if (iptable_name && strmatch(iptable_name, iptable->ipset_name))
+			zebra_flowspec_request_counters(iptable);
+		return HASHWALK_CONTINUE;
+	}
 
 	if (!iptable_name)
 		zebra_pbr_show_iptable_unit(iptable, vty, zns);

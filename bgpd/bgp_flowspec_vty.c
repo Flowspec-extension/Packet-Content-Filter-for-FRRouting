@@ -5,6 +5,7 @@
 
 #include <zebra.h>
 #include "command.h"
+#include "zapi_flowspec.h"
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_table.h"
@@ -18,6 +19,7 @@
 #include "bgpd/bgp_flowspec_private.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_pbr.h"
+#include "bgpd/bgp_zebra.h"
 
 /* Local Structures and variables declarations
  * This code block hosts the struct declared that host the flowspec rules
@@ -38,6 +40,7 @@ static const struct message bgp_flowspec_display_large[] = {
 	{FLOWSPEC_DSCP, "DSCP field"},
 	{FLOWSPEC_FRAGMENT, "Packet Fragment"},
 	{FLOWSPEC_FLOW_LABEL, "Packet Flow Label"},
+	{FLOWSPEC_PACKET_CONTENT, "Packet Content"}, /* CONTENT-FLOWSPEC MODIFICATION */
 	{0}
 };
 
@@ -55,6 +58,7 @@ static const struct message bgp_flowspec_display_min[] = {
 	{FLOWSPEC_DSCP, "dscp"},
 	{FLOWSPEC_FRAGMENT, "pktfrag"},
 	{FLOWSPEC_FLOW_LABEL, "flwlbl"},
+	{FLOWSPEC_PACKET_CONTENT, "content"}, /* CONTENT-FLOWSPEC MODIFICATION */
 	{0}
 };
 
@@ -130,7 +134,7 @@ void bgp_fs_nlri_get_string(unsigned char *nlri_content, size_t len,
 				break;
 			}
 			FS_STRING_UPDATE(count, ptr, format, len_string);
-			len_written = snprintf(ptr, len_string, "%s%s %s%s",
+			len_written = snprintfrr(ptr, len_string, "%s%s %s%s",
 					pre_extra,
 					lookup_msg(bgp_flowspec_display,
 						   type, ""),
@@ -243,6 +247,30 @@ void bgp_fs_nlri_get_string(unsigned char *nlri_content, size_t len,
 					lookup_msg(bgp_flowspec_display,
 					type, ""),
 					local_string, extra);
+			if (len_written > 0 && len_written < len_string) {
+				len_string -= len_written;
+				ptr += len_written;
+			}
+			break;
+		case FLOWSPEC_PACKET_CONTENT:
+			/* CONTENT-FLOWSPEC MODIFICATION: render all opaque fields in
+			 * text and JSON show output.
+			 */
+			ret = bgp_flowspec_packet_content_decode(
+				type_util, nlri_content + offset, len - offset,
+				local_string, &error, afi);
+			if (ret <= 0)
+				break;
+			if (json_path) {
+				json_object_string_add(json_path,
+					lookup_msg(bgp_flowspec_display, type, ""),
+					local_string);
+				break;
+			}
+			FS_STRING_UPDATE(count, ptr, format, len_string);
+			len_written = snprintfrr(ptr, len_string, "%s%s %s%s",
+				pre_extra, lookup_msg(bgp_flowspec_display, type, ""),
+				local_string, extra);
 			if (len_written > 0 && len_written < len_string) {
 				len_string -= len_written;
 				ptr += len_written;
@@ -361,6 +389,18 @@ void route_vty_out_flowspec(struct vty *vty, const struct prefix *p,
 				       "time", timebuf);
 		if (display == NLRI_STRING_FORMAT_JSON)
 			json_object_array_add(json_paths, json_time_path);
+	}
+	if (display == NLRI_STRING_FORMAT_LARGE &&
+	    bgp_flowspec_has_content((uint8_t *)p->u.prefix_flowspec.ptr,
+				     p->u.prefix_flowspec.prefixlen,
+				     family2afi(p->u.prefix_flowspec.family))) {
+		const char *id = bgp_zebra_flowspec_installed_id(path);
+
+		if (id)
+			vty_out(vty, "\tinstalled in PBR (" FSC_ID_PREFIX "%s)\n", id);
+		else
+			vty_out(vty, "\tPacket Content: %s\n", bgp_zebra_flowspec_status(path));
+		return;
 	}
 	if (display == NLRI_STRING_FORMAT_LARGE) {
 		struct bgp_path_info_extra *extra =
@@ -517,6 +557,8 @@ int bgp_fs_config_write_pbr(struct vty *vty, struct bgp *bgp,
 	RB_FOREACH (pbr_if, bgp_pbr_interface_head, head) {
 		vty_out(vty, "  local-install %s\n", pbr_if->name);
 	}
+	if (!bgp_pbr_interface_any && RB_EMPTY(bgp_pbr_interface_head, head))
+		vty_out(vty, "  no local-install any\n");
 	return declare_node ? 1 : 0;
 }
 
@@ -540,37 +582,36 @@ static int bgp_fs_local_install_interface(struct bgp *bgp,
 	}
 	if (no) {
 		if (!ifname) {
-			if (*bgp_pbr_interface_any) {
-				*bgp_pbr_interface_any = false;
-				/* remove all other interface list */
-				bgp_pbr_reset(bgp, afi);
-			}
-			return CMD_SUCCESS;
+			if (!*bgp_pbr_interface_any)
+				return CMD_SUCCESS;
+
+			*bgp_pbr_interface_any = false;
+			bgp_pbr_reset(bgp, afi);
+		} else {
+			pbr_if = bgp_pbr_interface_lookup(ifname, head);
+			if (!pbr_if)
+				return CMD_SUCCESS;
+			RB_REMOVE(bgp_pbr_interface_head, head, pbr_if);
+			XFREE(MTYPE_TMP, pbr_if);
 		}
-		pbr_if = bgp_pbr_interface_lookup(ifname, head);
-		if (!pbr_if)
-			return CMD_SUCCESS;
-		RB_REMOVE(bgp_pbr_interface_head, head, pbr_if);
-		return CMD_SUCCESS;
-	}
-	if (ifname) {
+	} else if (ifname) {
 		pbr_if = bgp_pbr_interface_lookup(ifname, head);
 		if (pbr_if)
 			return CMD_SUCCESS;
-		pbr_if = XCALLOC(MTYPE_TMP,
-				 sizeof(struct bgp_pbr_interface));
+		pbr_if = XCALLOC(MTYPE_TMP, sizeof(struct bgp_pbr_interface));
 		strlcpy(pbr_if->name, ifname, IFNAMSIZ);
 		RB_INSERT(bgp_pbr_interface_head, head, pbr_if);
 		*bgp_pbr_interface_any = false;
 	} else {
-		/* set to default */
-		if (!*bgp_pbr_interface_any) {
-			/* remove all other interface list
-			 */
-			bgp_pbr_reset(bgp, afi);
-			*bgp_pbr_interface_any = true;
-		}
+		if (*bgp_pbr_interface_any)
+			return CMD_SUCCESS;
+
+		bgp_pbr_reset(bgp, afi);
+		*bgp_pbr_interface_any = true;
 	}
+
+	if (afi == AFI_IP)
+		bgp_zebra_announce_flowspec_content(bgp);
 	return CMD_SUCCESS;
 }
 
@@ -579,7 +620,7 @@ DEFUN (bgp_fs_local_install_ifname,
 	"[no] local-install INTERFACE",
 	NO_STR
 	"Apply local policy routing\n"
-	"Interface name\n")
+	"Interface name or any\n")
 {
 	struct bgp *bgp = VTY_GET_CONTEXT(bgp);
 	int idx = 0;
@@ -589,6 +630,9 @@ DEFUN (bgp_fs_local_install_ifname,
 
 	if (!bgp)
 		return CMD_WARNING;
+
+	if (ifname && strmatch(ifname, "any"))
+		ifname = NULL;
 
 	return bgp_fs_local_install_interface(bgp, no, ifname,
 					      bgp_node_afi(vty));

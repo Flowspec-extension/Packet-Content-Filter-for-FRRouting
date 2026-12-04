@@ -16,6 +16,7 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_pbr.h"
 #include "bgpd/bgp_debug.h"
+#include "bgpd/bgp_flowspec.h"
 #include "bgpd/bgp_flowspec_util.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_route.h"
@@ -2837,6 +2838,23 @@ void bgp_pbr_update_entry(struct bgp *bgp, const struct prefix *p,
 
 	if (safi != SAFI_FLOWSPEC)
 		return; /* not supported */
+	/* The custom IPv4 backend owns the complete match, including content.
+	 * Never also install a broader rule through the legacy PBR path.
+	 */
+	if (bgp_flowspec_has_content((uint8_t *)p->u.prefix_flowspec.ptr,
+				     p->u.prefix_flowspec.prefixlen, afi)) {
+		if (!bgp_flowspec_content_enabled() || afi != AFI_IP ||
+		    bgp->vrf_id != VRF_DEFAULT) {
+			zlog_warn("FlowSpec Packet Content backend unavailable for this route");
+			return;
+		}
+		if (bgp_zebra_pbr_flowspec_send(
+			    bgp, (const uint8_t *)p->u.prefix_flowspec.ptr,
+			    p->u.prefix_flowspec.prefixlen,
+			    info, !nlri_update) < 0)
+			zlog_warn("FlowSpec IPv4 backend update failed");
+		return;
+	}
 	/* Make Zebra API structure. */
 	memset(&api, 0, sizeof(api));
 	api.vrf_id = bgp->vrf_id;

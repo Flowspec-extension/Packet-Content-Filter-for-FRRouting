@@ -5,6 +5,7 @@
  */
 
 #include <zebra.h>
+#include "zapi_flowspec.h"
 
 #include "command.h"
 #include "stream.h"
@@ -28,6 +29,7 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_route.h"
+#include "bgpd/bgp_flowspec.h"
 #include "bgpd/bgp_attr.h"
 #include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_nexthop.h"
@@ -1859,7 +1861,8 @@ enum zclient_send_status bgp_zebra_announce_actual(struct bgp_dest *dest,
 
 
 /* Announce all routes of a table to zebra */
-void bgp_zebra_announce_table(struct bgp *bgp, afi_t afi, safi_t safi)
+static void bgp_zebra_announce_table_filtered(struct bgp *bgp, afi_t afi, safi_t safi,
+					    bool content_only)
 {
 	struct bgp_dest *dest;
 	struct bgp_table *table;
@@ -1875,7 +1878,14 @@ void bgp_zebra_announce_table(struct bgp *bgp, afi_t afi, safi_t safi)
 	if (!table)
 		return;
 
-	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest))
+	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
+		const struct prefix *p = bgp_dest_get_prefix(dest);
+
+		if (content_only &&
+		    !bgp_flowspec_has_content((uint8_t *)p->u.prefix_flowspec.ptr,
+					     p->u.prefix_flowspec.prefixlen, afi))
+			continue;
+
 		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
 			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED) &&
 			    bgp_zebra_announce_eligible(pi)) {
@@ -1896,6 +1906,18 @@ void bgp_zebra_announce_table(struct bgp *bgp, afi_t afi, safi_t safi)
 
 				bgp_zebra_route_install(dest, pi, bgp, is_add, NULL, false);
 			}
+	}
+}
+
+void bgp_zebra_announce_table(struct bgp *bgp, afi_t afi, safi_t safi)
+{
+	bgp_zebra_announce_table_filtered(bgp, afi, safi, false);
+}
+
+void bgp_zebra_announce_flowspec_content(struct bgp *bgp)
+{
+	if (bgp->vrf_id == VRF_DEFAULT && bgp_flowspec_content_enabled())
+		bgp_zebra_announce_table_filtered(bgp, AFI_IP, SAFI_FLOWSPEC, true);
 }
 
 /* Announce routes of any bgp subtype of a table to zebra */
@@ -3153,6 +3175,177 @@ static int ipset_entry_notify_owner(ZAPI_CALLBACK_ARGS)
 	return 0;
 }
 
+enum {
+	FSC_STATUS_PENDING = FSC_PERMANENT + 1,
+	FSC_STATUS_WITHDRAWN,
+	FSC_STATUS_SEND_FAILED,
+};
+
+static uint64_t flowspec_request;
+static uint64_t flowspec_last_disconnect;
+
+const char *bgp_zebra_flowspec_status(const struct bgp_path_info *path)
+{
+	const struct bgp_path_info_extra_fs *fs = path->extra ? path->extra->flowspec : NULL;
+
+	if (!CHECK_FLAG(path->flags, BGP_PATH_SELECTED))
+		return "not selected";
+	if (!bgp_zclient || bgp_zclient->sock < 0)
+		return "Zebra disconnected";
+	if (!fs || fs->content_request <= flowspec_last_disconnect)
+		return "no installation result";
+	switch (fs->content_status) {
+	case FSC_OK:
+		return "installed in PBR";
+	case FSC_RETRY:
+		return "Zebra retry pending";
+	case FSC_PERMANENT:
+		return "Zebra rejected the rule";
+	case FSC_STATUS_PENDING:
+		return "awaiting Zebra confirmation";
+	case FSC_STATUS_WITHDRAWN:
+		return "withdrawn from Zebra Netfilter";
+	case FSC_STATUS_SEND_FAILED:
+		return "could not send request to Zebra";
+	}
+	return "unknown Zebra status";
+}
+
+const char *bgp_zebra_flowspec_installed_id(const struct bgp_path_info *path)
+{
+	const struct bgp_path_info_extra_fs *fs = path->extra ? path->extra->flowspec : NULL;
+
+	if (!fs || !fs->content_id[0] || fs->content_request <= flowspec_last_disconnect ||
+	    fs->content_status != FSC_OK || !CHECK_FLAG(path->flags, BGP_PATH_SELECTED) ||
+	    !bgp_zclient || bgp_zclient->sock < 0)
+		return NULL;
+
+	return fs->content_id;
+}
+
+int bgp_zebra_pbr_flowspec_send(struct bgp *bgp, const uint8_t *nlri, uint16_t nlri_len,
+			       struct bgp_path_info *path, bool withdraw)
+{
+	struct bgp_path_info_extra_fs *fs = NULL;
+	enum zclient_send_status status;
+	uint64_t request = ++flowspec_request;
+	struct ecommunity *ec = NULL;
+	uint16_t ec_len = 0;
+	struct bgp_pbr_config *pbr = bgp->bgp_pbr_cfg;
+	struct bgp_pbr_interface *iface;
+	char interfaces[FSC_IFACE_MAX][FSC_IFACE_LEN] = {};
+	uint16_t count = 0;
+	struct stream *s;
+
+	if (path) {
+		struct bgp_path_info_extra *extra = bgp_path_info_extra_get(path);
+
+		if (!extra->flowspec)
+			extra->flowspec =
+				XCALLOC(MTYPE_BGP_ROUTE_EXTRA_FS, sizeof(*extra->flowspec));
+		fs = extra->flowspec;
+		fs->content_request = request;
+		fs->content_status = FSC_STATUS_SEND_FAILED;
+		fs->content_id[0] = '\0';
+	}
+	if (!bgp_zclient || bgp_zclient->sock < 0 || !nlri_len || nlri_len > FSC_NLRI_MAX)
+		return -1;
+	if (!withdraw && pbr && !pbr->pbr_interface_any_ipv4) {
+		RB_FOREACH (iface, bgp_pbr_interface_head, &pbr->ifaces_by_name_ipv4) {
+			size_t len = strlen(iface->name);
+
+			if (!len || len >= FSC_IFACE_LEN || iface->name[len - 1] == '+' ||
+			    strmatch(iface->name, "!") || count == FSC_IFACE_MAX) {
+				zlog_warn("Cannot represent Packet Content interface scope");
+				count = 0;
+				break;
+			}
+			memcpy(interfaces[count++], iface->name, len);
+		}
+		/* An empty or unrepresentable restriction must never mean any. */
+		withdraw = count == 0;
+	}
+	if (!withdraw) {
+		ec = path && path->attr ? bgp_attr_get_ecommunity(path->attr) : NULL;
+		if (!ec || ec->unit_size != ECOMMUNITY_SIZE || !ec->size ||
+		    ec->size > FSC_ECOM_MAX / ECOMMUNITY_SIZE)
+			return -1;
+		ec_len = ec->size * ECOMMUNITY_SIZE;
+		if (fs)
+			fsc_rule_id(fs->content_id, nlri, nlri_len, ec->val, ec_len);
+	}
+
+	s = bgp_zclient->obuf;
+	stream_reset(s);
+	zclient_create_header(s, withdraw ? ZEBRA_PBR_FLOWSPEC_DELETE : ZEBRA_PBR_FLOWSPEC_ADD,
+			      VRF_DEFAULT);
+	stream_putq(s, request);
+	stream_putw(s, nlri_len);
+	stream_putw(s, ec_len);
+	stream_putw(s, count);
+	stream_put(s, nlri, nlri_len);
+	if (ec_len)
+		stream_put(s, ec->val, ec_len);
+	if (count)
+		stream_put(s, interfaces, count * sizeof(interfaces[0]));
+	stream_putw_at(s, 0, stream_get_endp(s));
+
+	status = zclient_send_message(bgp_zclient);
+	if (fs && status != ZCLIENT_SEND_FAILURE)
+		fs->content_status = FSC_STATUS_PENDING;
+
+	return status;
+}
+
+static int pbr_flowspec_notify(ZAPI_CALLBACK_ARGS)
+{
+	struct stream *s = zclient->ibuf;
+	struct prefix prefix = { .family = AF_FLOWSPEC };
+	struct bgp *bgp = bgp_get_default();
+	struct bgp_dest *dest;
+	struct bgp_path_info *path;
+	uint64_t request;
+	uint16_t nlri_len;
+	uint8_t withdraw, result;
+
+	STREAM_GETQ(s, request);
+	STREAM_GETC(s, withdraw);
+	STREAM_GETC(s, result);
+	STREAM_GETW(s, nlri_len);
+	if (!nlri_len || nlri_len > FSC_NLRI_MAX || STREAM_READABLE(s) != nlri_len ||
+	    withdraw > 1 || result > FSC_PERMANENT)
+		goto stream_failure;
+
+	if (bgp && bgp->rib[AFI_IP][SAFI_FLOWSPEC] && request > flowspec_last_disconnect) {
+		prefix.u.prefix_flowspec.family = AF_INET;
+		prefix.u.prefix_flowspec.prefixlen = nlri_len;
+		prefix.u.prefix_flowspec.ptr = (uintptr_t)(STREAM_DATA(s) + stream_get_getp(s));
+		dest = bgp_node_lookup(bgp->rib[AFI_IP][SAFI_FLOWSPEC], &prefix);
+		if (dest) {
+			for (path = bgp_dest_get_bgp_path_info(dest); path; path = path->next) {
+				struct bgp_path_info_extra_fs *fs =
+					path->extra ? path->extra->flowspec : NULL;
+
+				if (fs && fs->content_request == request) {
+					fs->content_status = withdraw && result == FSC_OK
+								     ? FSC_STATUS_WITHDRAWN
+								     : result;
+					break;
+				}
+			}
+			bgp_dest_unlock_node(dest);
+		}
+	}
+	if (result != FSC_OK)
+		zlog_warn("Packet Content request %" PRIu64 " %s: %s", request,
+			  withdraw ? "withdraw" : "install",
+			  result == FSC_RETRY ? "retrying in Zebra" : "rejected by Zebra");
+	return 0;
+
+stream_failure:
+	return -1;
+}
+
 static int iptable_notify_owner(ZAPI_CALLBACK_ARGS)
 {
 	uint32_t unique;
@@ -3488,6 +3681,8 @@ static void bgp_zebra_connected(struct zclient *zclient)
 			bgp_zebra_announce_table(bgp, afi, safi);
 		}
 
+		bgp_zebra_announce_flowspec_content(bgp);
+
 		BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(bgp, bgp->peer);
 	}
 
@@ -3504,6 +3699,8 @@ static void bgp_zebra_disconnected(struct zclient *zclient)
 {
 	struct bgp *bgp;
 	struct listnode *node;
+
+	flowspec_last_disconnect = flowspec_request;
 
 	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp)) {
 		/* zebra has lost the SIDs of BGP */
@@ -4624,6 +4821,7 @@ static zclient_handler *const bgp_handlers[] = {
 	[ZEBRA_IPSET_NOTIFY_OWNER] = ipset_notify_owner,
 	[ZEBRA_IPSET_ENTRY_NOTIFY_OWNER] = ipset_entry_notify_owner,
 	[ZEBRA_IPTABLE_NOTIFY_OWNER] = iptable_notify_owner,
+	[ZEBRA_PBR_FLOWSPEC_NOTIFY] = pbr_flowspec_notify,
 	[ZEBRA_ROUTE_NOTIFY_OWNER] = bgp_zebra_route_notify_owner,
 	[ZEBRA_SRV6_LOCATOR_ADD] = bgp_zebra_process_srv6_locator_add,
 	[ZEBRA_SRV6_LOCATOR_DELETE] = bgp_zebra_process_srv6_locator_delete,
