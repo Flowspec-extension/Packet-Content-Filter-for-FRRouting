@@ -5,6 +5,7 @@
 #include "zapi_flowspec.h"
 #include "zebra_flowspec_compile.h"
 #include <arpa/inet.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -784,27 +785,35 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 			if (zebra_flowspec_add_arg(s, "DROP"))
 				return -1;
 		} else if (action == 2 || action == 3) {
-			double amount = ceil((double)rate);
+			double configured_rate = rate;
+			uint32_t amount;
 
-			if (amount < 1 || amount > UINT32_MAX ||
-
-			    (action == 3 && (amount > 16777216 || amount != rate)))
+			if (configured_rate <= 0 || configured_rate > UINT32_MAX)
 				return -1;
+			amount = (uint32_t)configured_rate;
+			if (action == 3) {
+				if (amount > 16777216 || amount != configured_rate)
+					return -1;
+			} else if (amount < configured_rate) {
+				/* Round byte rates up to the next whole byte per second. */
+				amount++;
+			}
 			if (zebra_flowspec_add_arg(s, "-m"))
 				return -1;
 			if (zebra_flowspec_add_arg(s, "hashlimit"))
 				return -1;
 			if (zebra_flowspec_add_arg(s, "--hashlimit-above"))
 				return -1;
-			if (zebra_flowspec_add_arg(s, action == 3 ? "%.0f/second" : "%.0fb/second",
-						   amount))
+			if (zebra_flowspec_add_arg(s, "%" PRIu32 "%s/second", amount,
+						   action == 3 ? "" : "b"))
 				return -1;
 			/* Above the plain numeric burst limit, let hashlimit use
 			 * its default. Clamping can fall below the byte-rate minimum.
 			 */
 			if (action == 3 || amount <= 1000000) {
 				if (zebra_flowspec_add_arg(s, "--hashlimit-burst") ||
-				    zebra_flowspec_add_arg(s, "%.0f", action == 3 ? 1.0 : amount))
+				    zebra_flowspec_add_arg(s, "%" PRIu32,
+							   action == 3 ? 1U : amount))
 					return -1;
 			}
 			if (zebra_flowspec_add_arg(s, "--hashlimit-name"))

@@ -440,9 +440,12 @@ class BackendTests(unittest.TestCase):
 
     def test_hashlimit_burst_keeps_the_configured_rate(self):
         cases = (
+            (9001, 6, 0.25, "1b/second", "1"),
+            (9001, 6, 10.5, "11b/second", "11"),
             (9001, 6, 999999, "999999b/second", "999999"),
             (9001, 6, 1000000, "1000000b/second", "1000000"),
             (9001, 6, 1250000, "1250000b/second", None),
+            (9001, 6, 4294967040, "4294967040b/second", None),
             (9002, 12, 10, "10/second", "1"),
         )
         for port, subtype, rate, expected_rate, expected_burst in cases:
@@ -454,6 +457,9 @@ class BackendTests(unittest.TestCase):
                     self.assertNotIn("--hashlimit-burst", args)
                 else:
                     self.assertEqual(args[args.index("--hashlimit-burst") + 1], expected_burst)
+
+        with self.assertRaises(ValueError):
+            self.native(BASE + pc(), action(2**32))
 
     def test_invalid_pps(self):
         for rate in (0.5, 1.5, 16777218, float("inf"), float("nan"), -1):
