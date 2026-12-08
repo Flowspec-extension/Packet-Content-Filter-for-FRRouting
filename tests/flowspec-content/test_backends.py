@@ -448,8 +448,8 @@ class BackendTests(unittest.TestCase):
         rng = random.Random(42)
         for _ in range(250):
             n = rng.randrange(1, 256)
-            content = rng.randbytes(n)
-            mask = rng.randbytes(n)
+            content = rng.getrandbits(n * 8).to_bytes(n, "little")
+            mask = rng.getrandbits(n * 8).to_bytes(n, "little")
             if not any(mask):
                 mask = b"\xff" + mask[1:]
             otype = rng.randrange(2)
