@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <zebra.h>
+#include "json.h"
+#include "printfrr.h"
+#include <string.h>
+#include "tests/flowspec-content/test_native_lifecycle.h"
+#include "zebra/zebra_flowspec_queue.h"
+#include "zebra/zebra_pbr.h"
+
+DEFINE_HOOK(zebra_pbr_iptable_update, (int cmd, struct zebra_pbr_iptable *iptable), (cmd, iptable));
+
+int zebra_pbr_update_iptable(int cmd, struct zebra_pbr_iptable *iptable)
+{
+	return hook_call(zebra_pbr_iptable_update, cmd, iptable);
+}
+
+static char *kernel[32];
+static unsigned int count;
+static int fail_insert, fail_delete;
+static bool fail_action;
+static bool prerouting_hook;
+static struct {
+	char name[sizeof(FSC_ACTION_PREFIX) + FSC_ID_LEN - 1];
+	char *rule;
+	char *second;
+} actions[8];
+
+struct json_object *fsc_test_json_from_file(const char *path)
+{
+	assert(strstr(path, "flowspec-vpn-targets.json"));
+	return json_tokener_parse("{\"65000:100\":{\"mark\":102,\"table\":102}}");
+}
+
+static char *spec(const char *const argv[], unsigned int start)
+{
+	char text[32768];
+	size_t used = 0;
+
+	used += snprintfrr(text + used, sizeof(text) - used, "%s:", argv[4]);
+
+	for (unsigned int i = start; argv[i]; i++) {
+		int n = snprintfrr(text + used, sizeof(text) - used, "%s|", argv[i]);
+
+		assert(n >= 0 && (size_t)n < sizeof(text) - used);
+
+		used += n;
+	}
+	return strdup(text);
+}
+
+static int action_command(const char *op, const char *const argv[], int output)
+{
+	unsigned int i;
+
+	for (i = 0; i < array_size(actions); i++)
+		if (strmatch(actions[i].name, argv[6]))
+			break;
+	if (strmatch(op, "-N")) {
+		if (i < array_size(actions))
+			return 1;
+		for (i = 0; i < array_size(actions) && actions[i].name[0]; i++)
+			;
+		assert(i < array_size(actions));
+		strlcpy(actions[i].name, argv[6], sizeof(actions[i].name));
+		return 0;
+	}
+	if (i == array_size(actions))
+		return 1;
+	if (strmatch(op, "-S"))
+		return 0;
+	if (strmatch(op, "-C")) {
+		char *key = spec(argv, 7);
+		int result = (!actions[i].rule || !strmatch(actions[i].rule, key)) &&
+			     (!actions[i].second || !strmatch(actions[i].second, key));
+
+		free(key);
+		return result;
+	}
+	if (strmatch(op, "-A")) {
+		assert(!actions[i].second);
+		if (fail_action) {
+			fail_action = false;
+			return 4;
+		}
+		if (actions[i].rule)
+			actions[i].second = spec(argv, 7);
+		else
+			actions[i].rule = spec(argv, 7);
+		return 0;
+	}
+	if (strmatch(op, "-nvxL")) {
+		assert(actions[i].rule);
+		dprintf(output, " 7 700 DROP all\n");
+		return 0;
+	}
+	if (strmatch(op, "-F")) {
+		free(actions[i].rule);
+		actions[i].rule = NULL;
+		free(actions[i].second);
+		actions[i].second = NULL;
+		return 0;
+	}
+	assert(strmatch(op, "-X") && !actions[i].rule);
+	for (unsigned int j = 0; j < count; j++)
+		assert(!strstr(kernel[j], argv[6]));
+	actions[i].name[0] = '\0';
+	return 0;
+}
+
+int fsc_test_run(const char *binary, const char *const argv[], int output)
+{
+	const char *op = argv[5];
+
+	assert(strmatch(binary, "/usr/sbin/iptables"));
+	assert(strmatch(argv[4], "mangle"));
+	if (!argv[6]) {
+		assert(strmatch(op, "-S"));
+		for (unsigned int i = 0; i < array_size(actions); i++)
+			if (actions[i].name[0])
+				dprintf(output, "-N %s\n", actions[i].name);
+		return 0;
+	}
+	if (strmatch(argv[6], "PREROUTING")) {
+		if (strmatch(op, "-C"))
+			return !prerouting_hook;
+		assert(strmatch(op, "-I") && strmatch(argv[7], "1"));
+		prerouting_hook = true;
+		return 0;
+	}
+	if (strncmp(argv[6], FSC_ACTION_PREFIX, sizeof(FSC_ACTION_PREFIX) - 1) == 0)
+		return action_command(op, argv, output);
+	assert(strmatch(argv[6], FSC_CHAIN));
+	if (!strcmp(op, "-nvxL")) {
+		if (argv[7] && strmatch(argv[7], "--line-numbers")) {
+			for (unsigned int i = 0; i < count; i++) {
+				const char *name = strstr(kernel[i], "--comment|");
+
+				assert(name);
+				name += strlen("--comment|");
+				dprintf(output, "%u 0 0 DROP /* %.*s */\n", i + 1,
+					(int)strcspn(name, "|"), name);
+			}
+			return 0;
+		}
+		return 0;
+	}
+	if (!strcmp(op, "-N"))
+
+		return 0;
+	if (!strcmp(op, "-F")) {
+		for (unsigned int i = 0; i < count;) {
+			if (!strncmp(kernel[i], argv[4], strlen(argv[4]))) {
+				free(kernel[i]);
+				kernel[i] = kernel[--count];
+			} else
+				i++;
+		}
+		return 0;
+	}
+	char *key = spec(argv, !strcmp(op, "-I") ? 8 : 7);
+	unsigned int index = 0;
+
+	while (index < count && strcmp(kernel[index], key))
+
+		index++;
+	if (!strcmp(op, "-C")) {
+		free(key);
+		return index < count ? 0 : 1;
+	}
+	if (!strcmp(op, "-I")) {
+		unsigned int position = strtoul(argv[7], NULL, 10);
+
+		if (fail_insert > 0 && --fail_insert == 0) {
+			free(key);
+			return 4;
+		}
+		assert(count < array_size(kernel) && position && position <= count + 1);
+		index = position - 1;
+		memmove(kernel + index + 1, kernel + index, (count - index) * sizeof(*kernel));
+		kernel[index] = key;
+		count++;
+		return 0;
+	}
+	if (!strcmp(op, "-D")) {
+		free(key);
+		if (fail_delete > 0 && --fail_delete == 0)
+			return 4;
+		assert(index < count);
+		free(kernel[index]);
+		memmove(kernel + index, kernel + index + 1, (--count - index) * sizeof(*kernel));
+		return 0;
+	}
+	abort();
+}
+static struct fsc_job job = { .operation = FSC_INSTALL };
+static const uint8_t nlri[] = { 3,    0x81, 17, 5, 0x91, 0x23, 0x28, 14,
+				0x12, 0,    0,	2, 88,	 88,   255,  255 };
+static const uint8_t deny[] = { 0x80, 6, 0, 0, 0, 0, 0, 0 };
+static const uint8_t rate[] = { 0x80, 12, 0, 0, 0x42, 0xc8, 0, 0 };
+static const uint8_t redirect_rt[] = { 0x80, 8, 0xfd, 0xe8, 0, 0, 0, 100 };
+static void setjob(const uint8_t *n, size_t len, const uint8_t *e)
+{
+	job.operation = FSC_INSTALL;
+	job.nlri_len = len;
+	job.ecommunity_len = 8;
+	job.redirect_mark = 0;
+	job.target_vrf_table = 0;
+	job.redirect_ready = false;
+	memcpy(job.data, n, len);
+	memcpy(job.data + len, e, 8);
+}
+
+static void check_priority_pair(const uint8_t *first, size_t first_len, const uint8_t *second,
+				size_t second_len)
+{
+	char first_id[FSC_ID_LEN], second_id[FSC_ID_LEN];
+
+	fsc_rule_id(first_id, first, first_len, deny, sizeof(deny));
+	fsc_rule_id(second_id, second, second_len, rate, sizeof(rate));
+	for (unsigned int reverse = 0; reverse < 2; reverse++) {
+		if (reverse) {
+			setjob(second, second_len, rate);
+			assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+			setjob(first, first_len, deny);
+		} else {
+			setjob(first, first_len, deny);
+			assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+			setjob(second, second_len, rate);
+		}
+		assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 2);
+		assert(strstr(kernel[0], first_id) && strstr(kernel[1], second_id));
+
+		setjob(first, first_len, deny);
+		job.operation = FSC_REMOVE;
+		assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+		assert(strstr(kernel[0], second_id));
+
+		zebra_flowspec_backend_close();
+		assert(count == 0);
+	}
+}
+
+static void check_mixed_rule_priority(void)
+{
+	static const uint8_t ordinary_host[] = { 1, 32, 192, 0, 2, 7 };
+	static const uint8_t ordinary_prefix[] = { 1, 24, 192, 0, 2 };
+	static const uint8_t ordinary_protocol[] = { 1, 24, 192, 0, 2, 3, 0x81, 17 };
+	static const uint8_t content_prefix[] = { 1, 24, 192, 0,    2, 14,   0x10,
+						  0, 0,	 2,   0x45, 0, 0xff, 0xff };
+	static const uint8_t content_host[] = {
+		1, 32, 192, 0, 2, 7, 14, 0x10, 0, 0, 1, 0x45, 0xff,
+	};
+
+	/* An earlier component decides the order before Packet Content. */
+	check_priority_pair(ordinary_host, sizeof(ordinary_host), content_prefix,
+			    sizeof(content_prefix));
+	check_priority_pair(ordinary_protocol, sizeof(ordinary_protocol), content_prefix,
+			    sizeof(content_prefix));
+	check_priority_pair(content_host, sizeof(content_host), content_prefix,
+			    sizeof(content_prefix));
+
+	/* The longer component list wins when the common components match. */
+	check_priority_pair(content_prefix, sizeof(content_prefix), ordinary_prefix,
+			    sizeof(ordinary_prefix));
+}
+
+static const char *check_action(const char *id)
+{
+	for (unsigned int i = 0; i < array_size(actions); i++)
+		if (actions[i].name[0] && strstr(actions[i].name, id))
+			return actions[i].rule;
+	return NULL;
+}
+
+static void check_cross_action_priority(void)
+{
+	static const uint8_t short_match[] = { 3,  0x81, 17, 5, 0x91, 0x23, 0x28,
+					       14, 0x12, 0,  0, 1,    88,   255 };
+	char higher[FSC_ID_LEN], lower[FSC_ID_LEN];
+
+	fsc_rule_id(higher, nlri, sizeof(nlri), rate, sizeof(rate));
+	fsc_rule_id(lower, short_match, sizeof(short_match), redirect_rt, sizeof(redirect_rt));
+	for (unsigned int reverse = 0; reverse < 2; reverse++) {
+		setjob(reverse ? nlri : short_match, reverse ? sizeof(nlri) : sizeof(short_match),
+		       reverse ? rate : redirect_rt);
+		assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+		setjob(reverse ? short_match : nlri, reverse ? sizeof(short_match) : sizeof(nlri),
+		       reverse ? redirect_rt : rate);
+		assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 2);
+		assert(strstr(kernel[0], "-g|" FSC_ACTION_PREFIX) && strstr(kernel[0], higher));
+		assert(strstr(kernel[1], "-g|" FSC_ACTION_PREFIX) && strstr(kernel[1], lower));
+		const char *higher_action = check_action(higher);
+		const char *lower_action = check_action(lower);
+
+		assert(higher_action && strstr(higher_action, "--hashlimit-above|100/second|"));
+		assert(lower_action && strstr(lower_action, "-j|MARK|--set-mark|102|"));
+		zebra_flowspec_backend_close();
+		assert(count == 0 && !check_action(higher) && !check_action(lower));
+	}
+}
+
+static void check_redirect_to_ip(void)
+{
+	static const uint8_t ordinary_host[] = { 1, 32, 192, 0, 2, 7 };
+	static const uint8_t redirect_ip[] = { 0x01, 0x0c, 198, 51, 100, 2, 0, 0 };
+	char id[FSC_ID_LEN];
+
+	setjob(nlri, sizeof(nlri), deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	setjob(ordinary_host, sizeof(ordinary_host), redirect_ip);
+	job.redirect_mark = 512;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_RETRY && count == 1);
+	job.redirect_ready = true;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 2);
+	fsc_rule_id(id, ordinary_host, sizeof(ordinary_host), redirect_ip, sizeof(redirect_ip));
+	assert(strstr(kernel[0], id));
+	assert(strstr(check_action(id), "-j|MARK|--set-mark|512|"));
+
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	assert(!check_action(id));
+	zebra_flowspec_backend_close();
+	assert(count == 0);
+}
+
+static void check_dscp_marking(void)
+{
+	static const uint8_t marking[] = { 0x80, 9, 0, 0, 0, 0, 0, 32 };
+	char id[FSC_ID_LEN];
+
+	setjob(nlri, sizeof(nlri), marking);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	fsc_rule_id(id, nlri, sizeof(nlri), marking, sizeof(marking));
+	assert(strstr(check_action(id), "-j|DSCP|--set-dscp|32|"));
+
+	memcpy(job.data + job.nlri_len + sizeof(marking), deny, sizeof(deny));
+	job.ecommunity_len += sizeof(deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	fsc_rule_id(id, nlri, sizeof(nlri), job.data + job.nlri_len, job.ecommunity_len);
+	assert(strstr(check_action(id), "-j|DSCP|--set-dscp|32|"));
+	for (unsigned int i = 0; i < array_size(actions); i++)
+		if (actions[i].name[0] && strstr(actions[i].name, id))
+			assert(strstr(actions[i].second, "-j|DROP|"));
+
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	assert(!check_action(id));
+}
+
+int main(void)
+{
+	struct zebra_pbr_iptable ordinary = {};
+	uint64_t packets, bytes;
+	char id[FSC_ID_LEN], name[sizeof(FSC_ID_PREFIX) + FSC_ID_LEN - 1];
+
+	zebra_flowspec_backend_init();
+	assert(zebra_pbr_update_iptable(1, &ordinary) == 0 && count == 0);
+	strlcpy(actions[0].name, FSC_ACTION_PREFIX "0123456789abcdef0123", sizeof(actions[0].name));
+	actions[0].rule = strdup("mangle:-j|DROP|");
+	assert(actions[0].rule);
+	assert(!zebra_flowspec_backend_counters("match0x0000", &packets, &bytes));
+	setjob(nlri, sizeof(nlri), deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	assert(prerouting_hook);
+	assert(!check_action("0123456789abcdef0123"));
+	fsc_rule_id(id, nlri, sizeof(nlri), deny, sizeof(deny));
+	snprintfrr(name, sizeof(name), FSC_ID_PREFIX "%s", id);
+	assert(zebra_flowspec_backend_counters(name, &packets, &bytes));
+	assert(packets == 7 && bytes == 700);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	setjob(nlri, sizeof(nlri), rate);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	/* A failed action install must never publish its classifier entry. */
+	setjob(nlri, sizeof(nlri), deny);
+	fail_action = true;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_RETRY && count == 0);
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+	/* Narrow an existing unrestricted rule, retain overlapping interface
+	 * matches during replacement, then restore the unrestricted rule.
+	 */
+	setjob(nlri, sizeof(nlri), deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	job.scope.count = 2;
+	strlcpy(job.scope.names[0], "eth0", sizeof(job.scope.names[0]));
+	strlcpy(job.scope.names[1], "eth1", sizeof(job.scope.names[1]));
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 2);
+	assert(strstr(kernel[0], "-i|eth0|") && strstr(kernel[1], "-i|eth1|"));
+	job.scope.count = 1;
+	strlcpy(job.scope.names[0], "eth1", sizeof(job.scope.names[0]));
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	assert(strstr(kernel[0], "-i|eth1|"));
+	strlcpy(job.scope.names[0], "eth2", sizeof(job.scope.names[0]));
+	fail_insert = 1;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_RETRY && count == 0);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	assert(strstr(kernel[0], "-i|eth2|"));
+	job.scope.count = 0;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
+	assert(!strstr(kernel[0], "-i|"));
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	/* Failed expansion AND failed rollback must remain withdrawable. */
+	uint8_t port[] = { 5, 0x91, 0, 80 };
+
+	setjob(port, sizeof(port), deny);
+
+	fail_insert = 2;
+	fail_delete = 1;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_RETRY && count == 1);
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	/* Failed new update must not hide an older installed action. */
+	setjob(nlri, sizeof(nlri), deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+	setjob(nlri, sizeof(nlri), rate);
+	fail_insert = 1;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_RETRY && count == 1);
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	/* Permanent compile failure preserves old state until valid withdraw. */
+	setjob(nlri, sizeof(nlri), deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+	job.ecommunity_len = 0;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_PERMANENT && count == 1);
+	job.operation = FSC_REMOVE;
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
+	setjob(nlri, sizeof(nlri), deny);
+	assert(zebra_flowspec_backend_execute(&job) == FSC_OK);
+	zebra_flowspec_backend_close();
+	assert(count == 0);
+	check_mixed_rule_priority();
+	check_cross_action_priority();
+	check_redirect_to_ip();
+	check_dscp_marking();
+	for (unsigned int i = 0; i < array_size(actions); i++)
+		assert(!actions[i].name[0]);
+	puts("native lifecycle, partial install, failed rollback and superseding withdraw passed");
+	return 0;
+}

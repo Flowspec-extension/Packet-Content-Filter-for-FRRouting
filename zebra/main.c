@@ -170,6 +170,7 @@ static void sigint(void)
 		zserv_close_client(client);
 
 	zserv_close();
+	zebra_pbr_finish();
 
 	/* Once all the zclients are cleaned up, clean up the opaque module */
 	zebra_opaque_finish();

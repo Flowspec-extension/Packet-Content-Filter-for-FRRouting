@@ -26,6 +26,7 @@
 #include "zebra/kernel_netlink.h"
 #include "zebra/rule_netlink.h"
 #include "zebra/zebra_pbr.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_trace.h"
@@ -80,6 +81,8 @@ static ssize_t netlink_rule_msg_encode(
 	req->n.nlmsg_type = cmd;
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req->n.nlmsg_flags = NLM_F_REQUEST;
+	if (cmd == RTM_NEWRULE && dplane_ctx_rule_get_sock(ctx) == ZEBRA_FLOWSPEC_RULE_SOCK)
+		req->n.nlmsg_flags |= NLM_F_EXCL;
 
 	req->frh.family = family;
 	req->frh.action = FR_ACT_TO_TBL;
@@ -93,8 +96,7 @@ static ssize_t netlink_rule_msg_encode(
 		return 0;
 
 	/* interface on which applied */
-	if (!nl_attr_put(&req->n, buflen, FRA_IFNAME, ifname,
-			 strlen(ifname) + 1))
+	if (ifname[0] && !nl_attr_put(&req->n, buflen, FRA_IFNAME, ifname, strlen(ifname) + 1))
 		return 0;
 
 	/* source IP, if specified */
@@ -328,18 +330,25 @@ int netlink_rule_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 	else
 		rule.rule.action.table = frh->table;
 
-	/* TBD: We don't care about rules not specifying an IIF. */
-	if (tb[FRA_IFNAME] == NULL)
-		return 0;
-
 	if (tb[FRA_PROTOCOL])
 		proto = *(uint8_t *)RTA_DATA(tb[FRA_PROTOCOL]);
 
+	if (tb[FRA_IFNAME]) {
+		ifname = (char *)RTA_DATA(tb[FRA_IFNAME]);
+		strlcpy(rule.ifname, ifname, sizeof(rule.ifname));
+	} else {
+		/* Recognize leftover interface-independent FlowSpec rules. */
+		if (!startup || h->nlmsg_type != RTM_NEWRULE || proto != RTPROT_ZEBRA ||
+		    frh->family != AF_INET || rule.rule.priority != ZEBRA_FLOWSPEC_RULE_PRIORITY ||
+		    !tb[FRA_FWMARK])
+			return 0;
+		rule.rule.filter.fwmark = *(uint32_t *)RTA_DATA(tb[FRA_FWMARK]);
+		rule.rule.filter.filter_bm |= PBR_FILTER_FWMARK;
+		rule.rule.action.flags = PBR_ACTION_TABLE;
+	}
+
 	if (tb[FRA_IP_PROTO])
 		ip_proto = *(uint8_t *)RTA_DATA(tb[FRA_IP_PROTO]);
-
-	ifname = (char *)RTA_DATA(tb[FRA_IFNAME]);
-	strlcpy(rule.ifname, ifname, sizeof(rule.ifname));
 
 	if (h->nlmsg_type == RTM_NEWRULE)
 		op = DPLANE_OP_RULE_ADD;

@@ -28,5 +28,10 @@
 #define FLOWSPEC_DSCP			11
 #define FLOWSPEC_FRAGMENT		12
 #define FLOWSPEC_FLOW_LABEL		13 /* For IPv6 only */
+/* CONTENT-FLOWSPEC MODIFICATION: draft-05 has no IANA assignment yet.
+ * Experimental value 14 MUST match ExaBGP's constant and must be replaced
+ * on both peers once a code point is assigned.
+ */
+#define FLOWSPEC_PACKET_CONTENT 14
 
 #endif /* _FRR_BGP_FLOWSPEC_PRIVATE_H */
