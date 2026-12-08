@@ -298,6 +298,45 @@ class BackendTests(unittest.TestCase):
                 len(helper.build_specs(num(5, 80, width=2), action(), False)), 2
             )
 
+    def test_numeric_operator_sets(self):
+        # (destination port >= 80 AND <= 82) OR destination port == 90.
+        args, = self.native(num(3, 17) + bytes([5, 3, 80, 0x45, 82, 0x81, 90]))
+        self.assertEqual(args[args.index("--dports") + 1], "80:82,90")
+
+        for kind, location in (
+            (7, "0>>22&0x3c@0>>24&0xff"),
+            (8, "0>>22&0x3c@0>>16&0xff"),
+            (10, "0&0xffff"),
+            (11, "0>>16&0xfc>>2"),
+        ):
+            with self.subTest(component=kind):
+                args, = self.native(bytes([kind, 1, 32, 0x81, 46]))
+                self.assertIn(f"{location}=32,46", args)
+
+    def test_numeric_u32_union_across_matches(self):
+        selected = set(range(1, 40, 2))
+        nlri = bytes([11]) + bytes(
+            value
+            for dscp in sorted(selected)
+            for value in (0x81 if dscp == max(selected) else 1, dscp)
+        )
+        args, = self.native(nlri)
+        matches = []
+        for i, arg in enumerate(args):
+            if arg != "--u32":
+                continue
+            location, values = args[i + 1].split("=", 1)
+            self.assertEqual(location, "0>>16&0xfc>>2")
+            spans = [tuple(map(int, span.split(":"))) for span in values.split(",")]
+            self.assertLessEqual(len(spans), 10)
+            matches.append(spans)
+        self.assertGreater(len(matches), 1)
+        for dscp in range(64):
+            matched = all(
+                any(span[0] <= dscp <= span[-1] for span in spans) for spans in matches
+            )
+            self.assertEqual(matched, dscp in selected)
+
     def test_protocol_range(self):
         self.builds(num(3, 6, op=0x83) + pc(otype=2))
 

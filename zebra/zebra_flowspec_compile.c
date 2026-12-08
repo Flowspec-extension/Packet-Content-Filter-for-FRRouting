@@ -9,10 +9,10 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct range {
-	bool set;
 	unsigned int lo, hi;
 };
 struct operator_list {
@@ -22,7 +22,7 @@ struct operator_list {
 
 struct rule {
 	char src[32], dst[32];
-	struct range num[13];
+	struct operator_list num[13];
 	struct operator_list protocol, flags, fragment;
 	bool payload;
 	uint8_t otype, size;
@@ -137,7 +137,7 @@ static int parse(const uint8_t *p, size_t len, struct rule *r)
 	memset(r, 0, sizeof(*r));
 
 	while (pos < len) {
-		unsigned int kind = p[pos++], maximum;
+		unsigned int kind = p[pos++];
 
 		if (kind <= previous || kind > 14 || kind == 13)
 			return -1;
@@ -185,80 +185,16 @@ static int parse(const uint8_t *p, size_t len, struct rule *r)
 			pos += n;
 			continue;
 		}
-		if (kind == 3 || kind == 9 || kind == 12) {
-			struct operator_list *expr = kind == 3	 ? &r->protocol
-						     : kind == 9 ? &r->flags
-								 : &r->fragment;
+		struct operator_list *expr = kind == 3	  ? &r->protocol
+					     : kind == 9  ? &r->flags
+					     : kind == 12 ? &r->fragment
+							  : &r->num[kind];
 
-			expr->data = p + pos;
-			expr->len = fsc_operator_list_size(expr->data, len - pos, kind);
-			if (!expr->len)
-				return -1;
-			pos += expr->len;
-			continue;
-		}
-		maximum = (kind == 4 || kind == 5 || kind == 6 || kind == 10) ? 65535
-			  : kind == 11					      ? 63
-									      : 255;
-		struct range *v = &r->num[kind];
-		unsigned int index = 0;
-
-		v->set = true;
-
-		v->lo = 0;
-		v->hi = maximum;
-		for (;;) {
-			uint8_t op;
-			unsigned int n, lo = 0, hi = maximum;
-			uint64_t value = 0;
-
-			if (pos == len)
-				return -1;
-			op = p[pos++];
-			n = 1U << ((op >> 4) & 3);
-			if (n > len - pos)
-				return -1;
-			for (unsigned int i = 0; i < n; i++)
-				value = (value << 8) | p[pos++];
-			if (value > maximum)
-				return -1;
-			if ((op & 8) || !!(op & 0x40) != (index > 0))
-				return -1;
-			switch (op & 7) {
-			case 1:
-				lo = hi = value;
-				break;
-			case 2:
-				if (value == maximum)
-					return -1;
-				lo = value + 1;
-				break;
-			case 3:
-				lo = value;
-				break;
-			case 4:
-				if (!value)
-					return -1;
-				hi = value - 1;
-				break;
-			case 5:
-				hi = value;
-				break;
-			case 7:
-				break;
-			default:
-				return -1;
-			}
-			if (lo > v->lo)
-				v->lo = lo;
-			if (hi < v->hi)
-				v->hi = hi;
-			if (v->lo > v->hi)
-				return -1;
-			index++;
-			if (op & 0x80)
-				break;
-		}
+		expr->data = p + pos;
+		expr->len = fsc_operator_list_size(expr->data, len - pos, kind);
+		if (!expr->len)
+			return -1;
+		pos += expr->len;
 	}
 	return previous ? 0 : -1;
 }
@@ -303,26 +239,140 @@ static bool expression_matches(const struct operator_list *expr, unsigned int da
 	return group;
 }
 
-static int range_arg(struct fsc_spec *s, struct range v)
+static int compare_boundaries(const void *a, const void *b)
 {
-	return v.lo == v.hi ? zebra_flowspec_add_arg(s, "%u", v.lo)
-			    : zebra_flowspec_add_arg(s, "%u:%u", v.lo, v.hi);
+	unsigned int left = *(const unsigned int *)a;
+	unsigned int right = *(const unsigned int *)b;
+
+	return (left > right) - (left < right);
 }
 
-static int add_u32_match(struct fsc_spec *s, const char *location, struct range v)
+static unsigned int numeric_ranges(const struct operator_list *expr, unsigned int maximum,
+				   struct range *ranges)
 {
-	if (zebra_flowspec_add_arg(s, "-m"))
-		return -1;
-	if (zebra_flowspec_add_arg(s, "u32"))
-		return -1;
-	if (zebra_flowspec_add_arg(s, "--u32"))
-		return -1;
-	if (v.lo == v.hi) {
-		if (zebra_flowspec_add_arg(s, "%s=%u", location, v.lo))
+	/* Each operand adds at most two boundaries and occupies at least two bytes.
+	 * An expression's value is constant between consecutive boundaries.
+	 */
+	unsigned int boundaries[FSC_NLRI_MAX + 2] = { 0, maximum + 1 };
+	unsigned int count = 2, used = 0;
+
+	for (size_t offset = 0; offset < expr->len;) {
+		uint8_t op = expr->data[offset++];
+		size_t width = 1U << ((op >> 4) & 3);
+		uint64_t value = operator_value(expr->data + offset, width);
+
+		if (value > maximum || (op & 8) || (offset == 1 && (op & 0x40)))
+			return 0;
+		boundaries[count++] = value;
+		boundaries[count++] = value + 1;
+		offset += width;
+	}
+	qsort(boundaries, count, sizeof(*boundaries), compare_boundaries);
+	for (unsigned int i = 1; i < count; i++) {
+		unsigned int lo = boundaries[i - 1];
+		unsigned int end = boundaries[i];
+
+		if (lo == end || !expression_matches(expr, lo, 0))
+			continue;
+		if (used && ranges[used - 1].hi + 1 == lo)
+			ranges[used - 1].hi = end - 1;
+		else
+			ranges[used++] = (struct range){ lo, end - 1 };
+	}
+	return used;
+}
+
+static int format_ranges(char *text, size_t size, const struct range *ranges, unsigned int count)
+{
+	size_t used = 0;
+
+	for (unsigned int i = 0; i < count; i++) {
+		int n = snprintfrr(text + used, size - used, "%s%u", i ? "," : "", ranges[i].lo);
+
+		if (n < 0 || (size_t)n >= size - used)
 			return -1;
-	} else {
-		if (zebra_flowspec_add_arg(s, "%s=%u:%u", location, v.lo, v.hi))
+		used += n;
+		if (ranges[i].hi == ranges[i].lo)
+			continue;
+		n = snprintfrr(text + used, size - used, ":%u", ranges[i].hi);
+		if (n < 0 || (size_t)n >= size - used)
 			return -1;
+		used += n;
+	}
+	return 0;
+}
+
+static int add_u32_ranges(struct fsc_spec *s, const char *location, const struct range *ranges,
+			  unsigned int count)
+{
+	char values[15 * sizeof("65535:65535,")];
+
+	if (format_ranges(values, sizeof(values), ranges, count))
+		return -1;
+	return zebra_flowspec_add_arg(s, "-m") || zebra_flowspec_add_arg(s, "u32") ||
+	       zebra_flowspec_add_arg(s, "--u32") ||
+	       zebra_flowspec_add_arg(s, "%s=%s", location, values);
+}
+
+static int add_numeric_match(struct fsc_spec *s, const struct operator_list *expr,
+			     unsigned int kind)
+{
+	/* Multiport accepts up to 15 ports, with a range using two slots.
+	 * A u32 test accepts up to 10 alternative ranges.
+	 */
+	enum { MULTIPORT_SLOTS = 15, U32_RANGES = 10 };
+	static const char *const locations[] = {
+		[7] = "0>>22&0x3c@0>>24&0xff",
+		[8] = "0>>22&0x3c@0>>16&0xff",
+		[10] = "0&0xffff",
+		[11] = "0>>16&0xfc>>2",
+	};
+	struct range ranges[FSC_NLRI_MAX / 2 + 1];
+	unsigned int maximum = kind <= 6 || kind == 10 ? UINT16_MAX : kind == 11 ? 63 : UINT8_MAX;
+	unsigned int count = numeric_ranges(expr, maximum, ranges);
+
+	if (!count)
+		return -1;
+	if (kind <= 6) {
+		unsigned int slots = count;
+		char values[MULTIPORT_SLOTS * sizeof("65535:65535,")];
+		const char *option = kind == 4 ? "--ports" : kind == 5 ? "--dports" : "--sports";
+
+		for (unsigned int i = 0; i < count; i++)
+			slots += ranges[i].lo != ranges[i].hi;
+		if (slots > MULTIPORT_SLOTS || format_ranges(values, sizeof(values), ranges, count))
+			return -1;
+		return zebra_flowspec_add_arg(s, "-m") || zebra_flowspec_add_arg(s, "multiport") ||
+		       zebra_flowspec_add_arg(s, "%s", option) ||
+		       zebra_flowspec_add_arg(s, "%s", values);
+	}
+	if (kind == 10 && count == 1)
+		return zebra_flowspec_add_arg(s, "-m") || zebra_flowspec_add_arg(s, "length") ||
+		       zebra_flowspec_add_arg(s, "--length") ||
+		       zebra_flowspec_add_arg(s, "%u:%u", ranges[0].lo, ranges[0].hi);
+	if (count <= U32_RANGES)
+		return add_u32_ranges(s, locations[kind], ranges, count);
+
+	/* Each u32 test checks a distinct interval and allows every value
+	 * outside that interval. Their conjunction preserves the full union.
+	 */
+	unsigned int first = 0;
+	const unsigned int chunk = U32_RANGES - 2;
+
+	for (unsigned int i = 0; i < count; i += chunk) {
+		struct range allowed[U32_RANGES];
+		unsigned int size = MIN(chunk, count - i), used = 0;
+		unsigned int end = ranges[i + size - 1].hi + 1;
+
+		if (first)
+			allowed[used++] = (struct range){ 0, first - 1 };
+		memcpy(allowed + used, ranges + i, size * sizeof(*ranges));
+		used += size;
+		if (i + size < count)
+			allowed[used++] = (struct range){ end, maximum };
+		if (add_u32_ranges(s, locations[kind], allowed, used))
+			return -1;
+		first = end;
 	}
 	return 0;
 }
@@ -592,51 +642,25 @@ static int matches(struct fsc_spec *s, const struct rule *r, int proto)
 			return -1;
 	} else if (r->protocol.len && append_bitmap_match(s, &r->protocol, false))
 		return -1;
-	for (unsigned int k = 4; k <= 6; k++) {
-		if (!r->num[k].set)
-			continue;
-		if (proto != 6 && proto != 17)
-			return -1;
-		if (zebra_flowspec_add_arg(s, "-m"))
-			return -1;
-		if (zebra_flowspec_add_arg(s, "multiport"))
-			return -1;
-		if (zebra_flowspec_add_arg(s, "%s",
-					   k == 4   ? "--ports"
-					   : k == 5 ? "--dports"
-						    : "--sports"))
-			return -1;
-		if (range_arg(s, r->num[k]))
-			return -1;
-	}
-	if (r->num[7].set && add_u32_match(s, "0>>22&0x3c@0>>24&0xff", r->num[7]))
-		return -1;
-	if (r->num[8].set && add_u32_match(s, "0>>22&0x3c@0>>16&0xff", r->num[8]))
-		return -1;
-	if (r->flags.len && append_bitmap_match(s, &r->flags, true))
-		return -1;
-	if (r->num[10].set) {
-		{
-			if (zebra_flowspec_add_arg(s, "-m"))
+	for (unsigned int k = 4; k <= 11; k++) {
+		if (k == 9) {
+			if (r->flags.len && append_bitmap_match(s, &r->flags, true))
 				return -1;
+			continue;
 		}
-		if (zebra_flowspec_add_arg(s, "length"))
-			return -1;
-		if (zebra_flowspec_add_arg(s, "--length"))
-			return -1;
-		if (range_arg(s, r->num[10]))
+		if (!r->num[k].len)
+			continue;
+		if ((k <= 6 && proto != 6 && proto != 17) || add_numeric_match(s, &r->num[k], k))
 			return -1;
 	}
-	if (r->num[11].set && add_u32_match(s, "0>>16&0xfc>>2", r->num[11]))
-		return -1;
 	if (r->fragment.len && append_fragment_match(s, &r->fragment))
 		return -1;
 	/* Transport-relative tests cannot inspect non-initial fragments. */
-	if ((r->payload && (r->otype == 2 || r->otype == 3)) || r->num[7].set || r->num[8].set ||
+	if ((r->payload && (r->otype == 2 || r->otype == 3)) || r->num[7].len || r->num[8].len ||
 	    r->flags.len) {
-		struct range zero = { .set = true, .lo = 0, .hi = 0 };
+		const struct range zero = {};
 
-		if (add_u32_match(s, "4&0x1fff", zero))
+		if (add_u32_ranges(s, "4&0x1fff", &zero, 1))
 			return -1;
 	}
 	return r->payload ? append_packet_content_match(s, r) : 0;
@@ -652,7 +676,7 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 	memset(out, 0, sizeof(*out));
 	out->dscp = -1;
 
-	if (!p || !ecom || !id || ecommunity_len % 8 || parse(p, len, &r))
+	if (!p || len > FSC_NLRI_MAX || !ecom || !id || ecommunity_len % 8 || parse(p, len, &r))
 		return -1;
 	for (size_t i = 0; i < ecommunity_len; i += 8) {
 		const uint8_t *e = ecom + i;
@@ -709,7 +733,7 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 		required = 17;
 	if (r.payload && r.otype == 3)
 		required = 6;
-	if (r.num[7].set || r.num[8].set) {
+	if (r.num[7].len || r.num[8].len) {
 		if (required >= 0 && required != 1)
 			return -1;
 		required = 1;
@@ -726,7 +750,7 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 	else if (r.protocol.len == 2 && (r.protocol.data[0] & 7) == 1)
 		protocols[0] = r.protocol.data[1];
 	out->count = 1;
-	if (r.num[4].set || r.num[5].set || r.num[6].set) {
+	if (r.num[4].len || r.num[5].len || r.num[6].len) {
 		if (protocols[0] < 0) {
 			out->count = 0;
 			if (expression_matches(&r.protocol, 6, 0))

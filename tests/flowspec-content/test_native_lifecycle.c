@@ -91,6 +91,8 @@ static int action_command(const char *op, const char *const argv[], int output)
 	if (strmatch(op, "-nvxL")) {
 		assert(actions[i].rule);
 		dprintf(output, " 7 700 DROP all\n");
+		if (actions[i].second)
+			dprintf(output, " 7 700 DSCP all\n");
 		return 0;
 	}
 	if (strmatch(op, "-F")) {
@@ -131,16 +133,14 @@ int fsc_test_run(const char *binary, const char *const argv[], int output)
 		return action_command(op, argv, output);
 	assert(strmatch(argv[6], FSC_CHAIN));
 	if (!strcmp(op, "-nvxL")) {
-		if (argv[7] && strmatch(argv[7], "--line-numbers")) {
-			for (unsigned int i = 0; i < count; i++) {
-				const char *name = strstr(kernel[i], "--comment|");
+		for (unsigned int i = 0; i < count; i++) {
+			const char *name = strstr(kernel[i], "--comment|");
 
-				assert(name);
-				name += strlen("--comment|");
-				dprintf(output, "%u 0 0 DROP /* %.*s */\n", i + 1,
-					(int)strcspn(name, "|"), name);
-			}
-			return 0;
+			assert(name);
+			name += strlen("--comment|");
+			if (argv[7] && strmatch(argv[7], "--line-numbers"))
+				dprintf(output, "%u ", i + 1);
+			dprintf(output, "7 700 /* %.*s */\n", (int)strcspn(name, "|"), name);
 		}
 		return 0;
 	}
@@ -214,9 +214,12 @@ static void check_priority_pair(const uint8_t *first, size_t first_len, const ui
 				size_t second_len)
 {
 	char first_id[FSC_ID_LEN], second_id[FSC_ID_LEN];
+	char name[sizeof(FSC_ID_PREFIX) + FSC_ID_LEN - 1];
+	uint64_t packets, bytes;
 
 	fsc_rule_id(first_id, first, first_len, deny, sizeof(deny));
 	fsc_rule_id(second_id, second, second_len, rate, sizeof(rate));
+	snprintfrr(name, sizeof(name), FSC_ID_PREFIX "%s", first_id);
 	for (unsigned int reverse = 0; reverse < 2; reverse++) {
 		if (reverse) {
 			setjob(second, second_len, rate);
@@ -229,11 +232,14 @@ static void check_priority_pair(const uint8_t *first, size_t first_len, const ui
 		}
 		assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 2);
 		assert(strstr(kernel[0], first_id) && strstr(kernel[1], second_id));
+		assert(zebra_flowspec_backend_counters(name, &packets, &bytes));
+		assert(packets == 7 && bytes == 700);
 
 		setjob(first, first_len, deny);
 		job.operation = FSC_REMOVE;
 		assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
 		assert(strstr(kernel[0], second_id));
+		assert(!zebra_flowspec_backend_counters(name, &packets, &bytes));
 
 		zebra_flowspec_backend_close();
 		assert(count == 0);
@@ -327,6 +333,8 @@ static void check_dscp_marking(void)
 {
 	static const uint8_t marking[] = { 0x80, 9, 0, 0, 0, 0, 0, 32 };
 	char id[FSC_ID_LEN];
+	char name[sizeof(FSC_ID_PREFIX) + FSC_ID_LEN - 1];
+	uint64_t packets, bytes;
 
 	setjob(nlri, sizeof(nlri), marking);
 	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
@@ -341,6 +349,9 @@ static void check_dscp_marking(void)
 	for (unsigned int i = 0; i < array_size(actions); i++)
 		if (actions[i].name[0] && strstr(actions[i].name, id))
 			assert(strstr(actions[i].second, "-j|DROP|"));
+	snprintfrr(name, sizeof(name), FSC_ID_PREFIX "%s", id);
+	assert(zebra_flowspec_backend_counters(name, &packets, &bytes));
+	assert(packets == 7 && bytes == 700);
 
 	job.operation = FSC_REMOVE;
 	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 0);
@@ -389,6 +400,8 @@ int main(void)
 	strlcpy(job.scope.names[1], "eth1", sizeof(job.scope.names[1]));
 	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 2);
 	assert(strstr(kernel[0], "-i|eth0|") && strstr(kernel[1], "-i|eth1|"));
+	assert(zebra_flowspec_backend_counters(name, &packets, &bytes));
+	assert(packets == 14 && bytes == 1400);
 	job.scope.count = 1;
 	strlcpy(job.scope.names[0], "eth1", sizeof(job.scope.names[0]));
 	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);

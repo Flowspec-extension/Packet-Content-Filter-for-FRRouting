@@ -605,9 +605,10 @@ Linux VRF-lite backend. An RT not resolved to a local VRF can still use the
 operator-supplied mark mapping. The Linux policy rules installed by Zebra
 use priority 100.
 
-Protocol, TCP flags and fragment operator lists follow RFC 8955: AND
-groups are evaluated before OR. TCP flag matching accepts one- and two-octet
-masks and treats the TCP data offset bits as zero. For fragment matching,
+Numeric, TCP flags and fragment operator lists follow RFC 8955: AND
+groups are evaluated before OR. Port lists use the iptables multiport limit
+of 15 slots, with each range occupying two slots. TCP flag matching accepts
+one- and two-octet masks and treats the TCP data offset bits as zero. For fragment matching,
 ``is-fragment`` matches a nonzero fragment offset. Use ``first-fragment`` to
 match the initial fragment.
 
@@ -646,7 +647,7 @@ After Zebra confirms installation, ``show bgp ipv4 flowspec detail`` reports
 
 The named PBR query requests a counter sample asynchronously. Repeat the
 query to display the last available packet and byte counts. Each sample sums
-the Netfilter entries with the same rule comment. For direct inspection of a
+the classifier entries with the same rule comment. For direct inspection of a
 rule in the mangle table, match that same comment in the chain:
 
 .. code-block:: shell

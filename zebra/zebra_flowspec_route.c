@@ -62,7 +62,8 @@ bool zebra_flowspec_route_ready(uint32_t table, struct in_addr gateway)
 	    !CHECK_FLAG(route->status, ROUTE_ENTRY_REMOVED) &&
 	    CHECK_FLAG(route->status, ROUTE_ENTRY_INSTALLED) && route->nhe) {
 		nh = route->nhe->nhg.nexthop;
-		ready = nh && nh->type == NEXTHOP_TYPE_IPV4 &&
+		ready = nh &&
+			(nh->type == NEXTHOP_TYPE_IPV4 || nh->type == NEXTHOP_TYPE_IPV4_IFINDEX) &&
 			nh->gate.ipv4.s_addr == gateway.s_addr;
 	}
 	route_unlock_node(rn);

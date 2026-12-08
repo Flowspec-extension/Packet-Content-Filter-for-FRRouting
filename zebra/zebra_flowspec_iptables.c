@@ -163,9 +163,9 @@ static bool is_rule_id(const char *id)
 
 bool zebra_flowspec_backend_counters(const char *name, uint64_t *packets, uint64_t *bytes)
 {
-	char chain[sizeof(FSC_ACTION_PREFIX) + FSC_ID_LEN - 1];
+	char comment[sizeof("/* " FSC_ID_PREFIX " */") + FSC_ID_LEN - 1];
 	const char *const argv[] = {
-		"/usr/sbin/iptables", "-w", "5", "-t", "mangle", "-nvxL", chain, NULL
+		"/usr/sbin/iptables", "-w", "5", "-t", "mangle", "-nvxL", FSC_CHAIN, NULL
 	};
 	const size_t prefix_len = sizeof(FSC_ID_PREFIX) - 1;
 	FILE *output;
@@ -175,7 +175,7 @@ bool zebra_flowspec_backend_counters(const char *name, uint64_t *packets, uint64
 
 	if (strncmp(name, FSC_ID_PREFIX, prefix_len) || !is_rule_id(name + prefix_len))
 		return false;
-	action_chain_name(chain, sizeof(chain), name + prefix_len);
+	snprintfrr(comment, sizeof(comment), "/* %s */", name);
 	output = tmpfile();
 	if (!output)
 		return false;
@@ -187,7 +187,7 @@ bool zebra_flowspec_backend_counters(const char *name, uint64_t *packets, uint64
 	while (getline(&line, &size, output) >= 0) {
 		unsigned long long pkts, octets;
 
-		if (sscanf(line, "%llu %llu", &pkts, &octets) != 2)
+		if (!strstr(line, comment) || sscanf(line, "%llu %llu", &pkts, &octets) != 2)
 			continue;
 		*packets += pkts;
 		*bytes += octets;
