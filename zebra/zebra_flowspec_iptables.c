@@ -428,11 +428,14 @@ static int install_plan(const struct installed *entry, const char *ifname, unsig
 {
 	const struct fsc_plan *plan = &entry->plan;
 	char chain[sizeof(FSC_ACTION_PREFIX) + FSC_ID_LEN - 1];
+	const unsigned int count = plan->count;
 	unsigned int done = 0;
-	bool added[2] = { false, false };
+	bool added[array_size(plan->spec)] = {};
 
+	if (count > array_size(added))
+		return -1;
 	action_chain_name(chain, sizeof(chain), entry->id);
-	for (; done < plan->count; done++) {
+	for (; done < count; done++) {
 		int rc = ipt_match("-C", &plan->spec[done], chain, ifname, 0);
 
 		if (rc == 0)
@@ -442,7 +445,7 @@ static int install_plan(const struct installed *entry, const char *ifname, unsig
 		(*position)++;
 		added[done] = true;
 	}
-	if (done == plan->count)
+	if (done == count)
 		return 0;
 	/* All-or-nothing expansion (e.g. generic port -> TCP plus UDP). */
 	for (unsigned int i = 0; i < done; i++)

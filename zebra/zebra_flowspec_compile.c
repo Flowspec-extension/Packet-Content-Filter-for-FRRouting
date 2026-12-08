@@ -672,6 +672,7 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 {
 	struct rule r;
 	int protocols[2] = { -1, -1 }, required = -1, action = 0, actions = 0;
+	unsigned int count = 1;
 	float rate = 0;
 
 	memset(out, 0, sizeof(*out));
@@ -750,20 +751,19 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 		protocols[0] = required;
 	else if (r.protocol.len == 2 && (r.protocol.data[0] & 7) == 1)
 		protocols[0] = r.protocol.data[1];
-	out->count = 1;
 	if (r.num[4].len || r.num[5].len || r.num[6].len) {
 		if (protocols[0] < 0) {
-			out->count = 0;
+			count = 0;
 			if (expression_matches(&r.protocol, 6, 0))
-				protocols[out->count++] = 6;
+				protocols[count++] = 6;
 			if (expression_matches(&r.protocol, 17, 0))
-				protocols[out->count++] = 17;
-			if (!out->count)
+				protocols[count++] = 17;
+			if (!count)
 				return -1;
 		} else if (protocols[0] != 6 && protocols[0] != 17)
 			return -1;
 	}
-	for (unsigned int i = 0; i < out->count; i++) {
+	for (unsigned int i = 0; i < count; i++) {
 		struct fsc_spec *s = &out->spec[i];
 
 		if (matches(s, &r, protocols[i]))
@@ -827,5 +827,6 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 		}
 		/* Redirect's MARK and map lookup are supplied by the daemon adapter. */
 	}
+	out->count = count;
 	return 0;
 }
