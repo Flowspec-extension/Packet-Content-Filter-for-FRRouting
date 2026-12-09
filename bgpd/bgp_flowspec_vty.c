@@ -554,7 +554,8 @@ int bgp_fs_config_write_pbr(struct vty *vty, struct bgp *bgp,
 	RB_FOREACH (pbr_if, bgp_pbr_interface_head, head) {
 		vty_out(vty, "  local-install %s\n", pbr_if->name);
 	}
-	if (!bgp_pbr_interface_any && RB_EMPTY(bgp_pbr_interface_head, head))
+	if (afi == AFI_IP && bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT &&
+	    !bgp_pbr_interface_any && RB_EMPTY(bgp_pbr_interface_head, head))
 		vty_out(vty, "  no local-install any\n");
 	return declare_node ? 1 : 0;
 }
